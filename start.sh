@@ -3,8 +3,8 @@
 
 cd "$(dirname "$0")"
 
-pkill -f "python.*bot.py" 2>/dev/null
+pkill -9 -f "python.*bot.py" 2>/dev/null
 sleep 3
 
-nohup ./venv/bin/python bot.py > bot_stdout.log 2> bot_stderr.log &
-echo "Bot started (PID: $!)"
+setsid ./venv/bin/python bot.py > bot_stdout.log 2> bot_stderr.log &
+echo "Bot started"
