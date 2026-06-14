@@ -5,3 +5,5 @@ __pycache__/
 *.log
 venv/
 .env
+photos/
+_test_api.py
