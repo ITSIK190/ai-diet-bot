@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.enums import ChatAction
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import BotCommand, CallbackQuery, Message, InlineKeyboardMarkup, InlineKeyboardButton
@@ -288,7 +289,7 @@ async def catch_all(message: Message):
             log.error(f"Error parsing WebApp JSON from text: {e}")
     uid = str(message.from_user.id)
     try:
-        await message.answer_chat_action("typing")
+        await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
         resp = await generate_response(uid, text)
         await message.answer(resp)
     except Exception as e:
