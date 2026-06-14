@@ -4,15 +4,13 @@ import logging
 import os
 import urllib.parse
 from datetime import datetime
+from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import BotCommand, CallbackQuery, Message, InlineKeyboardMarkup, InlineKeyboardButton
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
-from local_db import init_db, get_user, save_user, get_schedules, add_schedule, delete_schedule, update_schedule
+from local_db import init_db, get_user, save_user, get_schedules, delete_schedule
 from keyboards import profile_webapp_keyboard, schedule_keyboard
 from bmi_calculator import calculate_goal_calories
 from ai_manager import generate_response, generate_nudge
@@ -29,18 +27,11 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 bot = Bot(token=os.getenv("TELEGRAM_BOT_TOKEN"))
-dp = Dispatcher(storage=MemoryStorage())
+dp = Dispatcher()
 
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://itsik190.github.io/ai-diet-bot/")
-
-user_memory: dict[str, list[dict]] = {}
-
-
-class P(StatesGroup):
-    sched_time = State()
-    sched_comment = State()
-    sched_edit_time = State()
-    sched_edit_comment = State()
+PHOTOS_DIR = os.path.join(os.path.dirname(__file__), "photos")
+os.makedirs(PHOTOS_DIR, exist_ok=True)
 
 
 def prof(data: dict) -> str:
@@ -72,38 +63,34 @@ def prof(data: dict) -> str:
     return text
 
 
-async def upd(msg, text, **kw):
+async def upd_msg(msg, text, **kw):
     try:
         await msg.edit_text(text, **kw)
     except TelegramBadRequest as e:
         if "not modified" not in str(e).lower():
             try:
                 await msg.answer(text, **kw)
-            except:
+            except Exception:
                 pass
 
 
 async def ans(cb, **kw):
     try:
         await cb.answer(**kw)
-    except:
+    except Exception:
         pass
 
 
-async def go_home(message, uid, state=None):
-    if state:
-        await state.clear()
+async def go_home(message, uid):
     data = await get_user(uid)
     url = _build_webapp_url(data)
     await message.answer(prof(data), reply_markup=profile_webapp_keyboard(url))
 
 
-async def go_home_cb(cb, uid, state=None):
-    if state:
-        await state.clear()
+async def go_home_cb(cb, uid):
     data = await get_user(uid)
     url = _build_webapp_url(data)
-    await upd(cb.message, prof(data), reply_markup=profile_webapp_keyboard(url))
+    await upd_msg(cb.message, prof(data), reply_markup=profile_webapp_keyboard(url))
 
 
 def _build_webapp_url(data: dict) -> str:
@@ -126,18 +113,8 @@ def _build_webapp_url(data: dict) -> str:
     return WEBAPP_URL
 
 
-def add_mem(uid, role, content):
-    if uid not in user_memory:
-        user_memory[uid] = []
-    user_memory[uid].append({"role": role, "content": content})
-    if len(user_memory[uid]) > 40:
-        user_memory[uid] = user_memory[uid][-40:]
-
-
-# /start
 @dp.message(Command("start"))
-async def cmd_start(message: Message, state: FSMContext):
-    await state.clear()
+async def cmd_start(message: Message):
     uid = str(message.from_user.id)
     existing = await get_user(uid)
     if not existing.get("name"):
@@ -145,34 +122,83 @@ async def cmd_start(message: Message, state: FSMContext):
     await go_home(message, uid)
 
 
-# /schedule
+@dp.message(Command("help"))
+async def cmd_help(message: Message):
+    text = (
+        "I'm your AI diet coach! Here's what I can do:\n\n"
+        "Just talk to me naturally:\n"
+        "• \"I had a chicken salad\" → I'll log the meal\n"
+        "• \"I weigh 78 kg\" → I'll update your biometrics\n"
+        "• \"Went for a 30 min run\" → I'll log the activity\n"
+        "• \"How am I doing today?\" → I'll show your daily balance\n"
+        "• \"Remind me to drink water at 2pm\" → I'll set a reminder\n"
+        "• Send a photo of your meal → I'll analyze it\n\n"
+        "Commands:\n"
+        "/schedule — Manage scheduled nudges\n"
+        "/nudge — Get encouragement\n"
+        "/today — Today's calorie summary\n"
+        "/log [food] — Quick meal log"
+    )
+    await message.answer(text)
+
+
 @dp.message(Command("schedule"))
 async def cmd_sched(message: Message):
     uid = str(message.from_user.id)
-    ss = await get_schedules(uid)
-    if ss:
-        lines = [f"{i+1}. {s['time']} - {s['comment']}" for i, s in enumerate(ss)]
-        text = "Your Scheduled Nudges\n\n" + "\n".join(lines)
-    else:
-        text = "No scheduled nudges."
-    await message.answer(text, reply_markup=schedule_keyboard())
+    resp = await generate_response(uid, "Show me my scheduled remind me to list them")
+    await message.answer(resp, reply_markup=schedule_keyboard())
 
 
-# /nudge
 @dp.message(Command("nudge"))
 async def cmd_nudge(message: Message):
     uid = str(message.from_user.id)
-    resp = await generate_nudge(uid, user_memory.get(uid))
-    await message.answer(f"💪 {resp}")
+    try:
+        resp = await generate_nudge(uid)
+        await message.answer(f"💪 {resp}")
+    except Exception as e:
+        log.error(f"Nudge error: {e}")
+        await message.answer("💪 Keep going, you're doing great!")
 
 
-# /cancel
-@dp.message(Command("cancel"))
-async def cmd_cancel(message: Message, state: FSMContext):
-    await go_home(message, str(message.from_user.id), state)
+@dp.message(Command("today"))
+async def cmd_today(message: Message):
+    uid = str(message.from_user.id)
+    resp = await generate_response(uid, "Show me my daily summary")
+    await message.answer(resp)
 
 
-# WebApp data handler — must be BEFORE catch-all F.text
+@dp.message(Command("log"))
+async def cmd_log(message: Message):
+    uid = str(message.from_user.id)
+    text = message.text.replace("/log", "", 1).strip()
+    if not text:
+        await message.answer("Usage: /log [what you ate]\nExample: /log chicken salad with rice")
+        return
+    resp = await generate_response(uid, f"I just ate: {text}")
+    await message.answer(resp)
+
+
+@dp.message(F.photo)
+async def photo_handler(message: Message):
+    uid = str(message.from_user.id)
+    try:
+        photo = message.photo[-1]
+        file = await bot.get_file(photo.file_id)
+        timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"{uid}_{timestamp}.jpg"
+        filepath = os.path.join(PHOTOS_DIR, filename)
+        await bot.download_file(file.file_path, filepath)
+
+        from local_db import add_pending_image
+        await add_pending_image(uid, filepath)
+
+        await message.answer("📸 Got the photo! Analyzing your meal now... Results coming right up!")
+        log.info(f"Photo saved for uid={uid}: {filepath}")
+    except Exception as e:
+        log.error(f"Photo download error: {e}", exc_info=True)
+        await message.answer(f"Sorry, couldn't process the photo: {e}")
+
+
 @dp.message(F.web_app_data)
 async def webapp_submit(message: Message):
     try:
@@ -212,23 +238,20 @@ async def webapp_submit(message: Message):
         await message.answer(f"Error saving profile: {e}")
 
 
-# catch-all -> AI (only when no FSM state is active)
 @dp.message(F.text)
-async def catch_all(message: Message, state: FSMContext):
+async def catch_all(message: Message):
     text = message.text.strip()
     if not text:
         return
-    # Handle "Nudge Me" from reply keyboard
     if text.lower() in ("nudge me", "nudge", "nudge_me"):
         uid = str(message.from_user.id)
         try:
-            resp = await generate_nudge(uid, user_memory.get(uid))
+            resp = await generate_nudge(uid)
             await message.answer(f"💪 {resp}")
         except Exception as e:
             log.error(f"Nudge error: {e}")
             await message.answer("💪 Keep going, you're doing great!")
         return
-    # Check if this is WebApp profile data (JSON starting with {"name":)
     if text.startswith('{"name"') or text.startswith('{"age"'):
         log.info(f"Detected WebApp JSON data in text message, treating as profile save")
         try:
@@ -260,38 +283,32 @@ async def catch_all(message: Message, state: FSMContext):
                 cal = calculate_goal_calories(w, h, age, gender, activity, goal)
                 await save_user(uid, {"bmi": round(bmi, 2), "daily_calories": cal})
             await go_home(message, uid)
-            log.info(f"Profile saved for uid={uid} (via text fallback)")
             return
         except Exception as e:
             log.error(f"Error parsing WebApp JSON from text: {e}")
     uid = str(message.from_user.id)
-    add_mem(uid, "user", text)
     try:
-        resp = await generate_response(uid, text, user_memory.get(uid))
-        add_mem(uid, "assistant", resp)
+        resp = await generate_response(uid, text)
         await message.answer(resp)
     except Exception as e:
         log.error(f"AI error for uid={uid}: {e}", exc_info=True)
         await message.answer("Sorry, something happened. Please try again in a moment.")
 
 
-# Nudge button callback
 @dp.callback_query(F.data == "nudge_me")
 async def cb_nudge(callback: CallbackQuery):
     uid = str(callback.from_user.id)
-    resp = await generate_nudge(uid, user_memory.get(uid))
+    resp = await generate_nudge(uid)
     await callback.answer()
     await callback.message.answer(f"💪 {resp}")
 
 
-# Profile callbacks
 @dp.callback_query(F.data.startswith("profile_"))
-async def profile_cb(callback: CallbackQuery, state: FSMContext):
+async def profile_cb(callback: CallbackQuery):
     uid = str(callback.from_user.id)
     action = callback.data.split("_", 1)[1]
-
     if action == "back":
-        await go_home_cb(callback, uid, state)
+        await go_home_cb(callback, uid)
         await ans(callback)
     elif action == "bmi":
         d = await get_user(uid)
@@ -315,7 +332,6 @@ async def profile_cb(callback: CallbackQuery, state: FSMContext):
         await ans(callback)
 
 
-# Schedule callbacks
 @dp.callback_query(F.data == "sched_view")
 async def s_view(callback: CallbackQuery):
     uid = str(callback.from_user.id)
@@ -325,86 +341,20 @@ async def s_view(callback: CallbackQuery):
         text = "Your Scheduled Nudges\n\n" + "\n".join(lines)
     else:
         text = "No scheduled nudges."
-    await upd(callback.message, text, reply_markup=schedule_keyboard())
+    await upd_msg(callback.message, text, reply_markup=schedule_keyboard())
     await ans(callback)
 
 
 @dp.callback_query(F.data == "sched_add")
-async def s_add(callback: CallbackQuery, state: FSMContext):
+async def s_add(callback: CallbackQuery):
     uid = str(callback.from_user.id)
-    if len(await get_schedules(uid)) >= 10:
-        await ans(callback, text="Max 10!", show_alert=True)
-        return
-    await state.set_state(P.sched_time)
-    await upd(callback.message, "Enter time (HH:MM):\nExample: 08:00")
+    await upd_msg(
+        callback.message,
+        "Just tell me what you'd like to be reminded about and when!\n"
+        "For example: \"Remind me to drink water at 14:00 daily\"\n"
+        "Or enter time here in HH:MM format:"
+    )
     await ans(callback)
-
-
-@dp.message(P.sched_time)
-async def s_time(message: Message, state: FSMContext):
-    t = message.text.strip()
-    try:
-        datetime.strptime(t, "%H:%M")
-    except ValueError:
-        await message.answer("Use HH:MM format")
-        return
-    await state.update_data(st=t)
-    await state.set_state(P.sched_comment)
-    await message.answer("Enter the nudge message:")
-
-
-@dp.message(P.sched_comment)
-async def s_comment(message: Message, state: FSMContext):
-    d = await state.get_data()
-    await add_schedule(str(message.from_user.id), d["st"], message.text.strip())
-    await message.answer(f"Nudge scheduled for {d['st']}!", reply_markup=schedule_keyboard())
-    await state.clear()
-
-
-@dp.callback_query(F.data == "sched_edit")
-async def s_edit(callback: CallbackQuery):
-    uid = str(callback.from_user.id)
-    ss = await get_schedules(uid)
-    if not ss:
-        await ans(callback, text="No schedules.", show_alert=True)
-        return
-    lines = [f"{i+1}. {s['time']} - {s['comment']}" for i, s in enumerate(ss)]
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        *[[InlineKeyboardButton(text=f"#{i+1} {s['time']}", callback_data=f"se_{s['id']}")] for i, s in enumerate(ss)],
-        [InlineKeyboardButton(text="Back", callback_data="profile_back")],
-    ])
-    await upd(callback.message, "Select to edit:\n" + "\n".join(lines), reply_markup=kb)
-    await ans(callback)
-
-
-@dp.callback_query(F.data.startswith("se_"))
-async def s_edit_sel(callback: CallbackQuery, state: FSMContext):
-    sid = int(callback.data[3:])
-    await state.update_data(eid=sid)
-    await state.set_state(P.sched_edit_time)
-    await upd(callback.message, "Enter new time (HH:MM):")
-    await ans(callback)
-
-
-@dp.message(P.sched_edit_time)
-async def s_edit_time(message: Message, state: FSMContext):
-    t = message.text.strip()
-    try:
-        datetime.strptime(t, "%H:%M")
-    except ValueError:
-        await message.answer("Use HH:MM format")
-        return
-    await state.update_data(et=t)
-    await state.set_state(P.sched_edit_comment)
-    await message.answer("Enter new comment:")
-
-
-@dp.message(P.sched_edit_comment)
-async def s_edit_comment(message: Message, state: FSMContext):
-    d = await state.get_data()
-    await update_schedule(str(message.from_user.id), d["eid"], d["et"], message.text.strip())
-    await message.answer("Schedule updated!", reply_markup=schedule_keyboard())
-    await state.clear()
 
 
 @dp.callback_query(F.data == "sched_delete")
@@ -419,7 +369,7 @@ async def s_del(callback: CallbackQuery):
         *[[InlineKeyboardButton(text=f"DEL #{i+1} {s['time']}", callback_data=f"sd_{s['id']}")] for i, s in enumerate(ss)],
         [InlineKeyboardButton(text="Back", callback_data="profile_back")],
     ])
-    await upd(callback.message, "Select to delete:\n" + "\n".join(lines), reply_markup=kb)
+    await upd_msg(callback.message, "Select to delete:\n" + "\n".join(lines), reply_markup=kb)
     await ans(callback)
 
 
@@ -427,16 +377,18 @@ async def s_del(callback: CallbackQuery):
 async def s_del_confirm(callback: CallbackQuery):
     sid = int(callback.data[3:])
     await delete_schedule(str(callback.from_user.id), sid)
-    await upd(callback.message, "Deleted!", reply_markup=schedule_keyboard())
+    await upd_msg(callback.message, "Deleted!", reply_markup=schedule_keyboard())
     await ans(callback)
 
 
-# Bot commands
 async def set_commands():
     await bot.set_my_commands([
         BotCommand(command="start", description="Profile"),
+        BotCommand(command="today", description="Today's summary"),
+        BotCommand(command="log", description="Log a meal"),
         BotCommand(command="nudge", description="Get encouragement"),
         BotCommand(command="schedule", description="Scheduled nudges"),
+        BotCommand(command="help", description="How to use"),
     ])
 
 
@@ -444,6 +396,8 @@ async def main():
     await init_db()
     await set_commands()
     asyncio.create_task(send_scheduled_messages(bot))
+    from batch_worker import process_pending_images
+    asyncio.create_task(process_pending_images(bot))
     log.info("Bot started")
     await dp.start_polling(bot, drop_pending_updates=True)
 
