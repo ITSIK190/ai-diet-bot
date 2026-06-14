@@ -147,7 +147,7 @@ def _build_system_prompt(user_data: dict) -> str:
     return prompt
 
 
-async def _call_api(messages: list, tools: list = None, max_tokens: int = 500, temperature: float = 0.7) -> dict:
+async def _call_api(messages: list, tools: list = None, max_tokens: int = 250, temperature: float = 0.7) -> dict:
     models_to_try = [MODEL] + FALLBACK_MODELS
     last_error = None
 
@@ -161,36 +161,31 @@ async def _call_api(messages: list, tools: list = None, max_tokens: int = 500, t
         kwargs["tool_choice"] = "auto"
 
     for model in models_to_try:
-        for attempt in range(2):
-            try:
-                resp = await client.chat.completions.create(model=model, **kwargs)
-                message = resp.choices[0].message
-                return {
-                    "content": (message.content or "").strip(),
-                    "tool_calls": message.tool_calls,
-                }
-            except RateLimitError:
+        try:
+            resp = await client.chat.completions.create(model=model, **kwargs)
+            message = resp.choices[0].message
+            return {
+                "content": (message.content or "").strip(),
+                "tool_calls": message.tool_calls,
+            }
+        except RateLimitError:
+            last_error = "rate_limit"
+            await asyncio.sleep(2)
+        except APITimeoutError:
+            last_error = "timeout"
+        except APIConnectionError:
+            last_error = "connection"
+        except APIStatusError as e:
+            if e.status_code == 429:
                 last_error = "rate_limit"
-                await asyncio.sleep(2 * (attempt + 1))
-            except APITimeoutError:
-                last_error = "timeout"
-                await asyncio.sleep(1)
-            except APIConnectionError:
-                last_error = "connection"
-                await asyncio.sleep(1)
-            except APIStatusError as e:
-                if e.status_code == 429:
-                    last_error = "rate_limit"
-                    await asyncio.sleep(2 * (attempt + 1))
-                elif e.status_code >= 500:
-                    last_error = "server"
-                    await asyncio.sleep(1)
-                else:
-                    last_error = f"api_{e.status_code}"
-                    break
-            except Exception as e:
-                last_error = str(e)
-                await asyncio.sleep(1)
+                await asyncio.sleep(2)
+            elif e.status_code >= 500:
+                last_error = "server"
+            else:
+                last_error = f"api_{e.status_code}"
+                break
+        except Exception as e:
+            last_error = str(e)
 
     friendly = {
         "rate_limit": "I'm getting a lot of requests right now. Try again in a minute.",
@@ -326,9 +321,9 @@ async def generate_response(user_id: str, user_message: str) -> str:
         if content:
             messages.append({"role": role, "content": content})
 
-    result = await _call_api(messages, tools=TOOLS, max_tokens=500, temperature=0.7)
+    result = await _call_api(messages, tools=TOOLS, max_tokens=250, temperature=0.7)
 
-    max_tool_rounds = 3
+    max_tool_rounds = 2
     tool_rounds = 0
 
     while result.get("tool_calls") and tool_rounds < max_tool_rounds:
@@ -361,7 +356,7 @@ async def generate_response(user_id: str, user_message: str) -> str:
                 "content": tool_result,
             })
 
-        result = await _call_api(messages, tools=TOOLS, max_tokens=500, temperature=0.7)
+        result = await _call_api(messages, tools=TOOLS, max_tokens=250, temperature=0.7)
 
     final_text = result.get("content", "I'm not sure how to respond to that. Could you rephrase?")
     await add_conversation(user_id, "assistant", final_text)
