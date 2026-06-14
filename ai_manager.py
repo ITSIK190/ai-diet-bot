@@ -30,7 +30,7 @@ FALLBACK_MODELS = [
 client = AsyncOpenAI(
     api_key=OPENROUTER_API_KEY,
     base_url="https://openrouter.ai/api/v1",
-    timeout=120,
+    timeout=25,
     max_retries=0,
 )
 

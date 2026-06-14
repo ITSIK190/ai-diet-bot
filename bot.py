@@ -9,7 +9,7 @@ from pathlib import Path
 from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
-from aiogram.types import BotCommand, CallbackQuery, Message, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.types import BotCommand, CallbackQuery, Message, InlineKeyboardMarkup, InlineKeyboardButton, ChatAction
 from local_db import init_db, get_user, save_user, get_schedules, delete_schedule
 from keyboards import profile_webapp_keyboard, schedule_keyboard
 from bmi_calculator import calculate_goal_calories
@@ -288,6 +288,7 @@ async def catch_all(message: Message):
             log.error(f"Error parsing WebApp JSON from text: {e}")
     uid = str(message.from_user.id)
     try:
+        await message.bot.send_chat_action(uid, ChatAction.TYPING)
         resp = await generate_response(uid, text)
         await message.answer(resp)
     except Exception as e:
