@@ -4,12 +4,29 @@ import json
 import logging
 import os
 
+from dotenv import load_dotenv
 from openai import AsyncOpenAI, APIConnectionError, APIStatusError, APITimeoutError, RateLimitError
 
 log = logging.getLogger(__name__)
 
+load_dotenv()
+
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-VISION_MODEL = "google/gemini-2.0-flash-lite-001"
+
+# Free OpenRouter vision models (all support image input). Nemotron VL is primary;
+# Gemma 4 vision free is kept as fallback because it is often rate-limited upstream.
+VISION_MODEL = os.getenv("OPENROUTER_VISION_MODEL", "nvidia/nemotron-3.5-super-vl:free")
+VISION_FALLBACK_MODELS = [
+    m.strip()
+    for m in os.getenv(
+        "OPENROUTER_VISION_FALLBACK_MODELS",
+        "google/gemma-4-31b-it:free,"
+        "google/gemma-4-26b-a4b-it:free,"
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free,"
+        "openrouter/free",
+    ).split(",")
+    if m.strip()
+]
 
 client = AsyncOpenAI(
     api_key=OPENROUTER_API_KEY,
@@ -51,40 +68,48 @@ async def _analyze_image(filepath: str) -> dict:
         }
     ]
 
-    for attempt in range(3):
-        try:
-            resp = await client.chat.completions.create(
-                model=VISION_MODEL,
-                messages=messages,
-                max_tokens=1000,
-                temperature=0.3,
-            )
-            raw = resp.choices[0].message.content or ""
-            raw = raw.strip()
-            if raw.startswith("```"):
-                lines = raw.split("\n")
-                raw = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
-            return json.loads(raw)
-        except json.JSONDecodeError as e:
-            log.warning(f"Vision JSON parse error (attempt {attempt+1}): {e}, raw: {raw[:200]}")
-            if attempt == 2:
-                return {"error": f"parse error: {e}", "food_items": [], "total_calories": 0}
-        except RateLimitError:
-            await asyncio.sleep(5 * (attempt + 1))
-        except APITimeoutError:
-            await asyncio.sleep(3)
-        except APIConnectionError:
-            await asyncio.sleep(3)
-        except APIStatusError as e:
-            if e.status_code == 429:
-                await asyncio.sleep(5 * (attempt + 1))
-            else:
-                return {"error": f"api error {e.status_code}", "food_items": [], "total_calories": 0}
-        except Exception as e:
-            log.error(f"Vision API error: {e}", exc_info=True)
-            return {"error": str(e), "food_items": [], "total_calories": 0}
+    models_to_try = [VISION_MODEL] + [m for m in VISION_FALLBACK_MODELS if m != VISION_MODEL]
+    last_error = "max retries"
 
-    return {"error": "max retries", "food_items": [], "total_calories": 0}
+    for attempt in range(3):
+        for model in models_to_try:
+            try:
+                resp = await client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    max_tokens=1000,
+                    temperature=0.3,
+                    extra_body={"reasoning": {"enabled": False}},
+                )
+                raw = resp.choices[0].message.content or ""
+                raw = raw.strip()
+                if raw.startswith("```"):
+                    lines = raw.split("\n")
+                    raw = "\n".join(lines[1:-1] if lines[-1].strip() == "```" else lines[1:])
+                return json.loads(raw)
+            except json.JSONDecodeError as e:
+                last_error = f"parse error: {e}"
+                log.warning(f"Vision JSON parse error ({model}, attempt {attempt+1}): {e}, raw: {raw[:200]}")
+            except RateLimitError:
+                last_error = "rate limit"
+                log.warning(f"Vision model {model} rate limited, trying next model")
+                await asyncio.sleep(2)
+            except APITimeoutError:
+                last_error = "timeout"
+                log.warning(f"Vision model {model} timed out, trying next model")
+            except APIConnectionError as e:
+                last_error = "connection"
+                log.warning(f"Vision model {model} connection error: {e}")
+            except APIStatusError as e:
+                last_error = f"api error {e.status_code}"
+                log.warning(f"Vision model {model} API error {e.status_code}: {e}")
+                if e.status_code == 429:
+                    await asyncio.sleep(2)
+            except Exception as e:
+                last_error = str(e)
+                log.error(f"Vision API error ({model}): {e}", exc_info=True)
+
+    return {"error": last_error, "food_items": [], "total_calories": 0}
 
 
 async def process_pending_images(bot):

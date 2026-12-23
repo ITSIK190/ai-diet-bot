@@ -20,17 +20,27 @@ load_dotenv()
 log = logging.getLogger(__name__)
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
-MODEL = "openrouter/owl-alpha"
+
+# Free OpenRouter models (all support tool calling). NVIDIA Nemotron is primary
+# because it is fast/reliable; Gemma 4 free is often rate-limited upstream.
+MODEL = os.getenv("OPENROUTER_MODEL", "nvidia/nemotron-3.5-lightning:free")
 FALLBACK_MODELS = [
-    "openai/gpt-oss-20b:free",
-    "nex-agi/nex-n2-pro:free",
-    "liquid/lfm-2.5-1.2b-instruct:free",
+    m.strip()
+    for m in os.getenv(
+        "OPENROUTER_FALLBACK_MODELS",
+        "nvidia/nemotron-3.5-super-vl:free,"
+        "nvidia/nemotron-3-ultra-550b-a55b:free,"
+        "google/gemma-4-31b-it:free,"
+        "google/gemma-4-26b-a4b-it:free,"
+        "openrouter/free",
+    ).split(",")
+    if m.strip()
 ]
 
 client = AsyncOpenAI(
     api_key=OPENROUTER_API_KEY,
     base_url="https://openrouter.ai/api/v1",
-    timeout=25,
+    timeout=40,
     max_retries=0,
 )
 
@@ -90,14 +100,14 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "initiate_meal_log",
-            "description": "Log a food/meal entry. Use when the user describes what they ate or drank.",
+            "description": "Log a food/meal entry. Use when the user describes what they ate or drank. Always estimate calories.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "description": {"type": "string", "description": "Description of the food/drink consumed"},
-                    "explicit_calories": {"type": ["number", "null"], "description": "Known calorie count if provided by user, otherwise null for estimation"},
+                    "explicit_calories": {"type": "number", "description": "Calorie estimate for the described food/drink. Use the user's number if provided, otherwise give your best estimate."},
                 },
-                "required": ["description"],
+                "required": ["description", "explicit_calories"],
             },
         },
     },
@@ -110,6 +120,30 @@ TOOLS = [
         },
     },
 ]
+
+
+def _opt_float(value):
+    """Parse a tool argument as float; treat None/null/empty strings as missing."""
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = value.strip()
+        if not value or value.lower() in ("none", "null", "n/a"):
+            return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _clean_str(value):
+    """Return a trimmed string, treating None/null/empty as missing."""
+    if value is None:
+        return None
+    value = str(value).strip()
+    if not value or value.lower() in ("none", "null", "n/a"):
+        return None
+    return value
 
 
 def _build_system_prompt(user_data: dict) -> str:
@@ -148,13 +182,15 @@ def _build_system_prompt(user_data: dict) -> str:
 
 
 async def _call_api(messages: list, tools: list = None, max_tokens: int = 250, temperature: float = 0.7) -> dict:
-    models_to_try = [MODEL] + FALLBACK_MODELS
+    models_to_try = [MODEL] + [m for m in FALLBACK_MODELS if m != MODEL]
     last_error = None
 
     kwargs = {
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
+        # Free reasoning-capable models: disable thinking so replies stay short and fast.
+        "extra_body": {"reasoning": {"enabled": False}},
     }
     if tools:
         kwargs["tools"] = tools
@@ -164,34 +200,44 @@ async def _call_api(messages: list, tools: list = None, max_tokens: int = 250, t
         try:
             resp = await client.chat.completions.create(model=model, **kwargs)
             message = resp.choices[0].message
+            content = (message.content or "").strip()
+            if not content and not message.tool_calls:
+                last_error = "empty"
+                log.warning(f"Model {model} returned an empty response, trying next model")
+                continue
             return {
-                "content": (message.content or "").strip(),
+                "content": content,
                 "tool_calls": message.tool_calls,
             }
         except RateLimitError:
             last_error = "rate_limit"
-            await asyncio.sleep(2)
+            log.warning(f"Model {model} rate limited, trying next model")
+            await asyncio.sleep(1)
         except APITimeoutError:
             last_error = "timeout"
-        except APIConnectionError:
+            log.warning(f"Model {model} timed out, trying next model")
+        except APIConnectionError as e:
             last_error = "connection"
+            log.warning(f"Model {model} connection error: {e}")
         except APIStatusError as e:
+            log.warning(f"Model {model} API error {e.status_code}: {e}")
             if e.status_code == 429:
                 last_error = "rate_limit"
-                await asyncio.sleep(2)
+                await asyncio.sleep(1)
             elif e.status_code >= 500:
                 last_error = "server"
             else:
                 last_error = f"api_{e.status_code}"
-                break
         except Exception as e:
             last_error = str(e)
+            log.warning(f"Model {model} failed: {e}")
 
     friendly = {
         "rate_limit": "I'm getting a lot of requests right now. Try again in a minute.",
         "timeout": "That took too long. Try again?",
         "connection": "Having trouble connecting. Check your internet and try again.",
         "server": "The AI service is temporarily down. Try again shortly.",
+        "empty": "I couldn't come up with a reply. Please try again.",
     }
     return {"content": friendly.get(last_error, "Something unexpected happened. Please try again."), "tool_calls": None}
 
@@ -200,18 +246,24 @@ async def _execute_tool(user_id: str, tool_name: str, arguments: dict) -> str:
     try:
         if tool_name == "update_biometrics":
             fields = {}
-            if "weight" in arguments and arguments["weight"]:
-                fields["weight_kg"] = float(arguments["weight"])
-            if "height" in arguments and arguments["height"]:
-                fields["height_cm"] = int(arguments["height"])
-            if "age" in arguments and arguments["age"]:
-                fields["age"] = int(arguments["age"])
-            if "gender" in arguments and arguments["gender"]:
-                fields["gender"] = arguments["gender"]
-            if "activity" in arguments and arguments["activity"]:
-                fields["activity"] = arguments["activity"]
-            if "goal_kg" in arguments and arguments["goal_kg"]:
-                fields["goal_kg"] = float(arguments["goal_kg"])
+            weight = _opt_float(arguments.get("weight"))
+            height = _opt_float(arguments.get("height"))
+            age = _opt_float(arguments.get("age"))
+            gender = _clean_str(arguments.get("gender"))
+            activity = _clean_str(arguments.get("activity"))
+            goal_kg = _opt_float(arguments.get("goal_kg"))
+            if weight:
+                fields["weight_kg"] = weight
+            if height:
+                fields["height_cm"] = int(height)
+            if age:
+                fields["age"] = int(age)
+            if gender:
+                fields["gender"] = gender.lower()
+            if activity:
+                fields["activity"] = activity.lower()
+            if goal_kg:
+                fields["goal_kg"] = goal_kg
             if fields:
                 await save_user(user_id, fields)
             d = await get_user(user_id)
@@ -238,30 +290,30 @@ async def _execute_tool(user_id: str, tool_name: str, arguments: dict) -> str:
             return "Profile updated. " + " | ".join(parts) if parts else "Profile updated."
 
         elif tool_name == "log_activity":
-            desc = arguments.get("activity_description", "activity")
-            duration = int(arguments.get("duration_minutes", 0))
-            calories_burned = float(arguments.get("estimated_calories_burned", 0))
+            desc = _clean_str(arguments.get("activity_description")) or "activity"
+            duration = int(_opt_float(arguments.get("duration_minutes")) or 0)
+            calories_burned = _opt_float(arguments.get("estimated_calories_burned")) or 0.0
             await add_activity_log(user_id, desc, duration, calories_burned)
             activities = await get_activity_logs_today(user_id)
             total_burned = sum(a["estimated_calories_burned"] for a in activities)
             return f"Logged: {desc} ({duration} min, ~{int(calories_burned)} kcal). Total burned today: ~{int(total_burned)} kcal."
 
         elif tool_name == "schedule_reminder":
-            reminder_type = arguments.get("reminder_type", "reminder")
-            time_str = arguments.get("time_string", "12:00")
+            reminder_type = _clean_str(arguments.get("reminder_type")) or "reminder"
+            time_str = _clean_str(arguments.get("time_string")) or "12:00"
             comment = f"{reminder_type} reminder"
             await add_schedule(user_id, time_str, comment)
             return f"Reminder set: {comment} at {time_str}."
 
         elif tool_name == "initiate_meal_log":
-            desc = arguments.get("description", "food")
-            explicit_cals = arguments.get("explicit_calories")
+            desc = _clean_str(arguments.get("description")) or "food"
+            explicit_cals = _opt_float(arguments.get("explicit_calories"))
             if explicit_cals is not None:
-                cals = float(explicit_cals)
+                cals = explicit_cals
                 await add_meal_log(user_id, desc, calories=cals)
             else:
+                cals = 0.0
                 await add_meal_log(user_id, desc, calories=0)
-                cals = 0
             total_today = await get_daily_calories(user_id)
             target = (await get_user(user_id)).get("daily_calories", 0)
             parts = [f"Logged: {desc}"]
@@ -358,7 +410,7 @@ async def generate_response(user_id: str, user_message: str) -> str:
 
         result = await _call_api(messages, tools=TOOLS, max_tokens=250, temperature=0.7)
 
-    final_text = result.get("content", "I'm not sure how to respond to that. Could you rephrase?")
+    final_text = (result.get("content") or "").strip() or "I'm not sure how to respond to that. Could you rephrase?"
     await add_conversation(user_id, "assistant", final_text)
     return final_text
 
@@ -386,4 +438,4 @@ async def generate_nudge(user_id: str) -> str:
     ]
 
     result = await _call_api(messages, max_tokens=150, temperature=0.8)
-    return result.get("content", f"Keep going, {name}! You're doing great!")
+    return (result.get("content") or "").strip() or f"Keep going, {name}! You're doing great!"
